@@ -119,6 +119,8 @@ def main():
         C.ok(not any(r['type'] == '压缩' for r in L.ca_log(pg)), 'G13 酒馆自己压过的请求体小锚不再压一遍（记录里没有「压缩」）')
         warns = [t for ty, t in con.lines if ty == 'warning' and '[小锚]' in t]
         C.ok(not warns, '小锚全程没有输出过警告', str(warns[:3]))
+        watch = pg.evaluate('async () => { const w = ChatAnchor.state.watch; return { loads: w.loads, saves: w.saves, warn: { ...w.warn }, log: (await ChatAnchor.log()).filter(r => r.type === "自检").map(r => r.msg) }; }')
+        C.ok(watch['loads'] > 0 and watch['saves'] > 0 and not watch['warn']['load'] and not watch['warn']['save'] and not watch['log'], '守门自检全程没有误报（读取和保存都看得到）', str(watch))
         b.close()
     return C.done()
 

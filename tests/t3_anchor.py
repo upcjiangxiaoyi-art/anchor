@@ -2,10 +2,11 @@
 t3_anchor.py — 装上小锚后的端到端检查（iPhone 视口 390×844）。
 
 A 自动快照   B 去重和跳过   C 断网读取失败   D 502 读取失败   I 第三方读取失败不误拦
-E 保存失败补存（含一直存不上时的横幅、慢速补存）   N 读取期间的空保存   O 读取返回 200 但内容是空的 / 没读完
+E 保存失败补存（含一直存不上时的横幅、慢速补存）   N 读取期间的空保存   O 读取返回 200 但内容是空的 / 没读完   P 守门自检
 F 掉楼检测和覆盖恢复   G 恢复成新聊天
 H 面板   J 增量重算   K 大请求体压缩   L 体检   M 瘦身（含标签段落预览、一步瘦身）
 """
+import re
 import sys
 import time
 from pathlib import Path
@@ -327,6 +328,77 @@ def main():
         L.wait_js(pg, f'ctx.chat.length === {n0 + 1}', timeout=20000)
         time.sleep(1.5)
         pg.evaluate('() => toastr.remove()')
+
+        # ───────── P 守门自检（1.2.13） ─────────
+        # 守门、补存、压缩都靠认出酒馆的读取和保存请求。酒馆换了办法、或者别的扩展接管了 fetch，小锚就看不到了，而且不会报错。
+        C.section('P 守门自检：小锚看不到酒馆的读取 / 保存时要说出来')
+        get_w = '() => { const w = ChatAnchor.state.watch; return { loads: w.loads, saves: w.saves, load: w.warn.load, save: w.warn.save, loadBad: w.loadBad, saveBad: w.saveBad }; }'
+        w0 = pg.evaluate(get_w)
+        C.ok(w0['loads'] >= 5 and w0['saves'] >= 5 and not w0['load'] and not w0['save'] and not any(r['type'] == '自检' for r in L.ca_log(pg)),
+             'P1 前面这一路（换聊天、读取失败、存不上、重读、新聊天）自检一次都没有误报', str(w0))
+        pg.evaluate('() => ChatAnchor.open("set")')
+        pg.wait_for_selector('.ca-panel [data-watch-line]')
+        line = pg.inner_text('.ca-panel [data-watch-line]')
+        diag = pg.evaluate('async () => await ChatAnchor.diag()')
+        C.ok('守门自检' in line and '正常' in line and re.search(r'小锚 \d+\.\d+\.\d+ · 酒馆 \d+\.\d+', diag) and '自检：看到读取' in diag and 'Mozilla' in diag,
+             'P2 设置页写着自检正常；「复制记录」最上面带着小锚和酒馆的版本', line.replace(chr(10), ' ') + ' | ' + diag.replace(chr(10), ' / ')[:170])
+        close_panel(pg)
+        # 模拟别的脚本接管了 fetch：聊天相关的请求从一个 iframe 里没被包过的 fetch 走，绕过小锚
+        L.wait_js(pg, '!ChatAnchor.state.watch.saveTimer', timeout=30000)
+        pg.evaluate('''() => {
+            const f = document.createElement('iframe'); f.style.display = 'none'; document.body.append(f);
+            const raw = f.contentWindow.fetch.bind(f.contentWindow);
+            window.__caPrevFetch = window.fetch;
+            window.fetch = function (input, init) {
+                const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+                return url.includes('/api/chats/') ? raw(new URL(url, location.href).href, init) : window.__caPrevFetch.apply(this, arguments);
+            };
+            ChatAnchor.state.watchWaitMs = 1200;
+            toastr.remove();
+        }''')
+        n_p = L.floors(NAME)
+        L.ev(pg, 'await ctx.openCharacterChat(arg);', fresh)
+        L.wait_js(pg, 'ctx.chatId === arg && ctx.chat.length >= 1', arg=fresh, timeout=20000)
+        pg.wait_for_timeout(500)
+        w1 = pg.evaluate(get_w)
+        L.open_chat(pg, NAME)
+        L.wait_js(pg, f'ctx.chat.length === {n_p}', timeout=20000)
+        pg.wait_for_timeout(800)
+        w2 = pg.evaluate(get_w)
+        C.ok(w1['loadBad'] == 1 and not w1['load'] and w2['load'] and any(r['type'] == '自检' and '没看到酒馆的读取请求' in r['msg'] for r in L.ca_log(pg)) and any('守门现在不起作用' in x for x in toasts(pg)),
+             'P3 连着两次换聊天都没看到读取：第一次先记着，第二次才提醒，并写进记录', f'{w1} -> {w2}')
+        pg.evaluate('() => ChatAnchor.open("cur")')
+        pg.wait_for_selector('.ca-panel [data-watch-banner="load"]')
+        bt = pg.inner_text('.ca-panel [data-watch-banner="load"]')
+        C.ok('守门现在不起作用' in bt and '把小锚更新到最新版' in bt and '快照、掉楼提醒和恢复照常可用' in bt, 'P4 面板顶部的横幅说清楚：什么不起作用、什么还能用、怎么办', bt.replace(chr(10), ' ')[:200])
+        pg.evaluate('() => { document.getElementById("toast-container").style.visibility = "hidden"; }')
+        pg.screenshot(path=str(OUT / 't3_watch.png'))
+        pg.evaluate('() => { document.getElementById("toast-container").style.visibility = ""; }')
+        close_panel(pg)
+        # 保存这头。第一次核对可能还算着接管之前见过的那次保存，所以发四次
+        marks = []
+        for i in range(4):
+            slash(pg, f'/send 自检测试 {i}')
+            pg.wait_for_timeout(1700)
+            marks.append(pg.evaluate(get_w)['save'])
+        w3 = pg.evaluate(get_w)
+        C.ok(marks[:2] == [False, False] and w3['save'] and any(r['type'] == '自检' and '没看到酒馆往服务器保存' in r['msg'] for r in L.ca_log(pg)) and L.floors(NAME) == n_p + 4,
+             'P5 连着几次发消息都没看到保存：前两次不吭声，之后提醒（酒馆其实存上了，只是小锚看不到）', f'marks={marks} {w3} floors={L.floors(NAME)}')
+        # 把 fetch 还回去：一看到请求就恢复正常
+        pg.evaluate('() => { window.fetch = window.__caPrevFetch; }')
+        slash(pg, '/send 恢复以后')
+        pg.wait_for_timeout(600)
+        L.ev(pg, 'await ctx.openCharacterChat(arg);', fresh)
+        L.wait_js(pg, 'ctx.chatId === arg && ctx.chat.length >= 1', arg=fresh, timeout=20000)
+        L.open_chat(pg, NAME)
+        L.wait_js(pg, f'ctx.chat.length === {n_p + 5}', timeout=20000)
+        pg.wait_for_function('() => ![...document.querySelectorAll("#toast-container .toast")].some(x => /守门现在不起作用|没看到酒馆往服务器保存/.test(x.innerText))', timeout=8000)
+        w4 = pg.evaluate(get_w)
+        lg = L.ca_log(pg)
+        C.ok(not w4['load'] and not w4['save'] and any('守门恢复正常' in r['msg'] for r in lg) and any('又看到保存请求了' in r['msg'] for r in lg),
+             'P6 请求又看得到了：两条提醒自动消失，记录里写了恢复', str(w4))
+        pg.evaluate('() => { ChatAnchor.state.watchWaitMs = 20000; toastr.remove(); }')
+        time.sleep(1)
 
         # ───────── F 掉楼检测和覆盖恢复 ─────────
         C.section('F 掉楼检测和覆盖恢复')

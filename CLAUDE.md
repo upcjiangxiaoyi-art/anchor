@@ -1,6 +1,6 @@
 # 小锚（st-chat-anchor）交接
 
-SillyTavern 第三方扩展，防丢楼。v1.0–1.2.0 在 claude.ai 里写完；v1.2.1 起在 Claude Code 里继续。测试在原版 ST 1.19.0（release 分支，提交 06bde93）上跑，`tests/run.sh` 一键起酒馆、跑全部脚本（见下面「测试」）。
+SillyTavern 第三方扩展，防丢楼。v1.0–1.2.0 在 claude.ai 里写完；v1.2.1 起在 Claude Code 里继续。测试在原版 ST 上跑，`tests/run.sh` 一键起酒馆、跑全部脚本（见下面「测试」）。到 1.2.12 为止用的是 1.19.0（release 分支，提交 06bde93）；2026-12-10 起换成当时最新的 **1.19.1**（提交 82b64a4，2026-11-19 发布），全部脚本通过。
 
 用户：江。用中文沟通，主要在 iPhone 上用酒馆。她和她的用户长期丢楼，旧插件「聊天记录快速恢复」（作者已弃坑）救不回来。
 
@@ -89,6 +89,15 @@ t3 的 M1b、M10、M10b、M23–M32 测这些。
 
 **一直存不上时**（v1.2.12；起因是 413 那次用户只看到一条几秒就消失的提示，要翻「记录」才知道原因）：`saveStateChanged` 在第 4 次失败或失败满 30 秒后挂一条不消失的 toast（`S.saveToast`，点了打开面板，这一段失败期间不再弹）。面板顶部的 `[data-save-slot]` 里是常驻横幅（`saveBannerHtml`，哪一页都显示；`updateSaveBanner` 只改这一块，不重画面板，免得打断用户在设置页打字）：从几点起、试了几次、原因、怎么办、「现在再存一次」。`explainSave(ls)` 把状态码翻成大白话（`why` / `todo` / `refresh`）；只有 CSRF 失效（403 且响应里有 csrf）是必须刷新页面的。存上以后横幅和 toast 自动消失，记录里写「补存成功（之前 N 次没存上，前后约 M 分钟）」。
 
+**守门自检**（v1.2.13）：守门、补存、压缩都靠包住 fetch、认出 `/api/chats/get` 和 `/api/chats/save`。酒馆哪天换了地址、换了发请求的办法，或者别的扩展接管了 fetch，小锚就成了摆设，而且不会有任何报错。所以自己核对（状态在 `S.watch`）：
+- fetch 包装里每认出一个请求就 `noteSeen(info)`：读取记进 `loadSeen`（聊天键的集合），保存记下时间 `saveSeenAt`（只算键等于当前聊天的）。
+- **读取**：`onChatChanged` 一开头调 `checkLoadSeen(info)`。聊天键和上一次 `CHAT_CHANGED` 时不一样（真的换了聊天），而 `loadSeen` 里没有这个键 → 记一次没看到，连续 2 次就提醒；看到一次就清零并撤掉提醒。每次核对完清空 `loadSeen`。不算的情况：启动后的第一次（`prevKey` 还是 `undefined`，那次读取可能发生在小锚装好之前）、同一个聊天的重读、别的扩展手动发的 `CHAT_CHANGED`（键没变）、没开聊天。
+- **保存**：`MESSAGE_SENT` 时调 `expectSave()`。酒馆里打字发送是**先存再发事件**（`sendMessageAsUser`），`/send` 是**先发事件再存**，所以不看先后：记下这次的时间 `lastArm`，过 `S.watchWaitMs`（20 秒）再看「上一次核对的那条消息之后，有没有见过这个聊天的保存请求」（`saveSeenAt >= 上一次的 lastArm`）。同一时刻只挂一个定时器。连续 3 次没看到就提醒；`noteSeen` 一看到保存就清零并撤掉提醒。因为第一次核对可能还算着出问题之前见过的那次保存，实际要发 4 条才提醒。只用 `MESSAGE_SENT`：`MESSAGE_RECEIVED` 在打开只有 1 楼的聊天时也会发（`first_message`），而且别的扩展爱手动发它。
+- 保存这头除了「酒馆换了办法」，还能抓到酒馆自己的毛病：1.19.x 的 `saveChatConditional` 如果卡在某个不返回的 await 上（比如 integrity 弹窗一直没人处理），`isChatSaving` 一直是 true，之后每次保存都在等锁超时后**悄悄跳过**（开发分支给它加了 60 秒硬超时）。
+- 提醒的样子：`setWatchWarn(kind, on)` 写一条「自检」记录、挂一条不消失的 toast（点了打开面板）；面板顶部横幅 `watchBannerHtml()` 和「一直存不上」的横幅共用 `[data-save-slot]`（`topBannerHtml()`）。读取那条说明守门不起作用、快照和恢复照常、让用户更新小锚或复制记录；保存那条让用户先立即快照、看有没有没处理的弹窗、不行就刷新再用快照恢复。
+- 「设置」页第一行写着这次打开页面以来看到读取、保存各几次（`[data-watch-line]`）。「复制记录」最上面多两行 `diagLine()`：小锚版本、酒馆版本（`stVersion()` 读 `/version`）、自检计数、浏览器答没答应长期保留快照（`navigator.storage.persisted()`）、UA。
+- t3 的 P 组：从一个 iframe 里拿没被包过的 fetch，让聊天相关的请求绕过小锚，模拟「别的脚本接管了 fetch」。t6、t7 结尾各有一项「自检全程没有误报」。
+
 **大请求体自动压缩**（v1.2.7）：2026-11-08 用户的保存全部 413——上个月改的 nginx 500m 被重置回 50m（1Panel 会重写 nginx.conf），聊天刚过 50 MiB。酒馆自己的 `compressRequest` 只压 `minPayloadSize`（256kb）到 `maxPayloadSize`（**默认 8mb**）之间的请求体，且 worker 3 秒超时，所以几十 MB 的聊天一直裸着发。服务器端是 `bodyParser.json({ limit: '500mb' })`，`inflate` 默认开，无条件接受 `Content-Encoding: gzip`。于是守门的保存分支改走 `sendSave()`：请求体是字符串（酒馆没压过）且超过 `S.gzipAbove`（4 MiB）就用 `CompressionStream('gzip')` 压一遍再发，头里加 `Content-Encoding: gzip`（`classify` 在压缩前已经从字符串里拿到了文件名）；服务器回 400/415 且不是 integrity 错误 → 置 `S.gzipBroken`，原样重发一次，之后不再压；任何异常都原样发。设置 `gzipSaves` 默认开。本机 43.3 MB 的测试聊天：压到 4.7 MB，压缩 + 本地上传共 1.5 秒（测试文本重复度高，真实聊天估计压到 15–25%）。注意「恢复成新聊天」走 multipart 的 `/api/chats/import`，压不了，大聊天在反代限制没放开前只能用「覆盖当前聊天」。
 
 **恢复**
@@ -105,7 +114,7 @@ t3 的 M1b、M10、M10b、M23–M32 测这些。
 
 `importToCharacter()`：先切到目标角色再导入。酒馆第一次打开角色时才建聊天目录，目录不存在时 `/api/chats/import` 返回 200 + `{error:true}`。
 
-**调试入口**：`window.ChatAnchor`（`open / snapshot / list / stats / log / restoreInPlace / restoreAsNew / checkup / slim / slimPlan / quickSlim / explainSave / canSaveNow / legacy / server / state`）。测试用的旋钮都在 `state` 上：`srvTimeoutMs`（服务器列表超时）、`retryQuick` / `retrySlow`（补存间隔）、`slimHintMin`（瘦身提示门槛）、`gzipAbove`。
+**调试入口**：`window.ChatAnchor`（`open / snapshot / list / stats / log / restoreInPlace / restoreAsNew / checkup / slim / slimPlan / quickSlim / explainSave / canSaveNow / legacy / server / state`）。还有 `diag()`（复制记录用的那两行）。测试用的旋钮都在 `state` 上：`srvTimeoutMs`（服务器列表超时）、`retryQuick` / `retrySlow`（补存间隔）、`watchWaitMs`（自检等保存的时间）、`slimHintMin`（瘦身提示门槛）、`gzipAbove`。
 
 ## 不要破坏的约定
 
@@ -124,6 +133,8 @@ t3 的 M1b、M10、M10b、M23–M32 测这些。
 # 准备一次：克隆 ST release 分支并装依赖
 git clone --depth 1 --branch release https://github.com/SillyTavern/SillyTavern.git ~/st && (cd ~/st && npm install --omit=dev)
 pip install playwright   # Chromium 用 Playwright 自带的，或设 CHROMIUM_PATH 指向现成的
+# 云端会话里：容器换了以后这些都要重来（克隆、npm install、pip）。先用 add_repo 给 SillyTavern/SillyTavern 开只读，
+# 克隆到它指定的 /home/user/sillytavern/sillytavern；pip 的 playwright 版本要和容器里 node 的 playwright 一致（pip install playwright==<那个版本>）。
 
 # 跑全部（起酒馆 → t1 t3 t4 t5 t6 → 关酒馆）
 ST_DIR=~/st tests/run.sh
@@ -135,11 +146,11 @@ ST_DIR=~/st KEEP_ST=1 tests/run.sh t5
 
 - `stlib.py`：公共库。iPhone 视口 390×844 + 触摸；`Fault` 用 Playwright 路由让某个接口断网 / 返回指定状态码和内容（回调里不能 sleep，会卡住同步 API）；`Hold` 把请求按住不放、调 `release()` 才放行（请求已经过了小锚的 fetch 包装，用来造「正在读取」的那几秒）；`slow_fetch` 在页面里给 fetch 加延迟模拟慢服务器（延迟发生在小锚的包装**之前**，这期间小锚还不知道有读取）；磁盘聊天文件读写；`Checks` 计数。
 - `t1_rootcause.py`：不装小锚复现根因，四个场景（断网 reload / 502 openCharacterChat / 200 + 空对象 / 200 但 JSON 不完整），16 项。
-- `t3_anchor.py`：A 自动快照，B 去重和跳过，C 断网读取失败，D 502 读取失败，I 第三方读取失败不误拦（含 21 秒等标记作废），E 保存失败补存，F 掉楼检测和覆盖恢复，G 恢复成新聊天，H 面板（含「改了什么」标签、弹窗、忽略字段），J 增量重算，K 大请求体自动压缩，L 体检，E 里还有一直存不上时的横幅、慢速补存、网络恢复时马上补存（E7–E14），N 读取期间的空保存，O 读取返回 200 但内容是空的 / 没读完（含两条不误伤：新聊天、用户自己删光），M 瘦身（含 M11/M13 重读慢、重读中 0 楼，M14–M22 标签段落，M23–M32 预览和一步瘦身），139 项，约 7 分钟。
+- `t3_anchor.py`：A 自动快照，B 去重和跳过，C 断网读取失败，D 502 读取失败，I 第三方读取失败不误拦（含 21 秒等标记作废），E 保存失败补存，F 掉楼检测和覆盖恢复，G 恢复成新聊天，H 面板（含「改了什么」标签、弹窗、忽略字段），J 增量重算，K 大请求体自动压缩，L 体检，E 里还有一直存不上时的横幅、慢速补存、网络恢复时马上补存（E7–E14），N 读取期间的空保存，O 读取返回 200 但内容是空的 / 没读完（含两条不误伤：新聊天、用户自己删光），M 瘦身（含 M11/M13 重读慢、重读中 0 楼，M14–M22 标签段落，M23–M32 预览和一步瘦身），P 守门自检（P1–P6），145 项，约 8 分钟。
 - `t4_legacy.py`：旧插件备份救援，8 项。
 - `t5_server.py`：服务器备份页。前 7 项是 1.2.0 的（中文文件名角色卡 `韩川央.png` 自动复制、跑完删掉），然后是 1.2.1 的慢服务器不卡面板 / 只发一个请求，1.2.2 的刷新页面后直接用记住的列表 / 504 给处理办法，最后是超时提示保留旧列表，21 项。
-- `t6_group.py`：群聊根因复现 + 守门（断网、502 两条路径）+ 掉楼 + 两种恢复，33 项，约 3 分钟。用户说群聊优先级低，但代码已经验证过能跑。
-- `t7_compression.py`：酒馆开了 `requestCompression` 时的守门、补存、覆盖恢复，以及酒馆压过的请求体小锚不重复压，14 项。要另起一个实例：`ST_COMPRESS=1 ST_PORT=8124 ST_DATA=/tmp/st-data2 ST_DIR=~/st tests/run.sh t7`（run.sh 会从 default/config.yaml 生成开了压缩、minPayloadSize 2kb 的配置）。
+- `t6_group.py`：群聊根因复现 + 守门（断网、502 两条路径）+ 掉楼 + 两种恢复 + 自检没有误报，34 项，约 3 分钟。用户说群聊优先级低，但代码已经验证过能跑。
+- `t7_compression.py`：酒馆开了 `requestCompression` 时的守门、补存、覆盖恢复，以及酒馆压过的请求体小锚不重复压、自检没有误报，15 项。要另起一个实例：`ST_COMPRESS=1 ST_PORT=8124 ST_DATA=/tmp/st-data2 ST_DIR=~/st tests/run.sh t7`（run.sh 会从 default/config.yaml 生成开了压缩、minPayloadSize 2kb 的配置）。
 - `t8_perf.py`：几千楼的性能基线，只打印数字，阈值很宽。`FLOORS=5000 tests/run.sh t8`。
 
 注意事项：`/send`、`/sendas`、`/cut` 用来模拟发消息、回复、删楼（走 `ctx.executeSlashCommandsWithOptions`）。角色卡 PNG 里记着「当前聊天名」，酒馆打开角色时按它建聊天，所以导入类检查要按 `ctx.chatId` 核对文件，不能数目录里的文件。toast 会盖住面板顶部的页签，计时的点击要先 `toastr.remove()`。路由回调里不能对 gzip 请求体读 `post_data`（会抛 UnicodeDecodeError，请求就永远不放行）。**路由回调只在 Python 正在调 Playwright 的时候才执行**：还有请求没处理完时要等，用 `pg.wait_for_timeout()`，不能用 `time.sleep()`（那几秒里被拦的请求会一直挂着，回调的计数也不会动）。**不要挂 `page.on('request'/'response')`**：Playwright 会把每个请求的请求体整个传给 Python，几十 MB 的聊天保存一次就让 `evaluate` 卡 30 秒，测出来的时间全是假的（`stlib.Console` 因此只挂 console 和 pageerror）。
@@ -157,11 +168,18 @@ ST_DIR=~/st KEEP_ST=1 tests/run.sh t5
    2026-11-09 体检「钟小叶」887 楼 19.8 MB：正文 15.9 MB 里 `<draw>` 段落 9.9 MB（439 楼，每条回复约 22 KB，是小海螺让模型写在正文里的画图指令），`<content>` 5.2 MB 才是故事本身；`extra.ipe_inject_layers` 1.9 MB。清 `<draw>` 前让她去小海螺那边确认三件事：显示已生成的图不依赖正文里的 `<draw>`、重载/切聊天不再往 mes/swipes 里重写、以后画图指令生成完就从正文收走并把大数据放自己的文件。2026-11-12 用户说都处理好了（这边没验证）。之后她在瘦身里填 `draw` 清老楼；清完再体检，若 `<draw>` 的数字又长回来就是重写没改干净。
 9. 50 MB 的聊天：v1.2.5 改成增量重算（见「快照」一段）。用户 2026-11-09 实测瘦身：843 楼 55.3 MB → 30.5 MB，压缩后上传 22.1 → 10.6 MB；swipe 副本 15.6 → 0.8 MB（剩的是最近 50 楼 + 渲染过的），思维链 2.8 → 0.13 MB。生图插件和小海螺的数据（约 15 MB）还在，等它们迁移。
 10. 大聊天基线（`FLOORS=824 WORDS=1500 EXTRA_KB=40 tests/run.sh t8`，43.3 MB，本机 Chromium）：改前没变化重算 458 ms（27.5 MB 时）、每份快照 400 ms；改后没变化重算 17 ms、改一楼 17 ms、连续 15 份平均 31 ms/份。首次打开仍要全量：酒馆打开 2.5 秒 + 小锚首次快照 1.3 秒。`loadSnapData` 改成按 chatKey 整批 `getAll` 再挑，43 MB 读出来 0.37 秒（原来逐楼 get）。覆盖恢复 6.7 秒，其中酒馆自己的上传 3.5 秒 + 重载 2.3 秒；恢复成新聊天 3.8 秒。之前测出的「35 秒」是测试工具的假象（见测试注意事项）。
-11. 2026-11-12 用户说目前很稳，问还有什么可改进的。提了六条建议，她说「听哥哥的」，1.2.12 做了前三条（标签段落预览、存不上时的横幅、一步瘦身），做的过程中又发现并补了守门的两个洞（第 7、8 条）。**还没做的**：
-    - 上游报告（第 7 条）。
+11. 用户两次问「还有什么可改进的」，她点头的都做了：2026-11-12 → 1.2.12（标签段落预览、存不上时的横幅、一步瘦身，顺带补了守门第 7、8 条）；2026-12-10 → 1.2.13（在最新版酒馆上重跑测试、守门自检）。她当时说「目前大家用着都不错」。**提过但还没做的**：
+    - 让用户都升到 1.2.12 以上（更早的版本拦不住守门第 7 条那两种情况）。`manifest.json` 的 `auto_update` 现在是 false；酒馆文档说打开后「酒馆自己的版本变了的时候」会自动更新扩展。这是分发方式的决定，等她拿主意，没动。
+    - 帮助页（给她的用户看的几个大白话问答）。
+    - 体检记住上一次的结果，下次直接写出涨了多少、哪一项涨的。
     - 瘦身可选清老楼里别的扩展留下的 `extra.*`（要她先确认那些扩展不再读老楼里的数据）。
-    - 设置页显示 `navigator.storage.persisted()` 的结果（启动时已调 `persist()`，但没告诉用户浏览器答没答应）。
+    - 上游报告（第 7 条）。
     - 请她在 iPhone 上试一次导出（`navigator.share`）。
+    **她明确否决的**：增量保存（在服务器上装配套插件，只传变了的楼）。她说风险太大，不要再提，除非她自己问起。
     顺带核对过：自动锁定的快照（掉楼前 / 恢复前 / 瘦身前）在 `chooseKeep` 里只护最新 8 份，她每次瘦身攒下的「瘦身前」不会无限增长。
 12. 1.2.12 守门第 7 条在用户的真实环境里还没遇到过触发（刚发布）。如果她或她的用户看到「没有读取成功…服务器返回的内容是空的」的弹窗，让她把「记录」页复制过来：要分清是服务器真读不出文件（酒馆日志里会有报错）、还是误伤（在别处清空过聊天）。
 13. `restoreInPlace` 仍然用 `!c.chat.length` 判断「正在重新读取」。聊天真的是空的（没有开场白的角色、被清空的聊天）时没法覆盖恢复，只能用「恢复成新聊天」。可以改成看 `S.loading`，没动。
+14. **酒馆下一个版本要留意的**（2026-12-10 看的开发分支 staging，提交 c96a1d0，版本号还是 1.19.1）。读取和保存聊天的流程没变（`getChat` / `getChatResult` 原样，根因还在），小锚依赖的接口都在。有两处和小锚沾边：
+    - 服务器在 integrity 强制覆盖（`force: true`）之前，会先把原文件另存成 `chat_pre_overwrite_<key>_<时间>.jsonl`，和普通备份放在一起，「服务器」页也会列出来。小锚的 `backupKeyOf` 对文件名的解析会把它的 key 认成 `pre_overwrite_<key>`，对不上角色卡。到时候要把这个前缀认出来、标成「覆盖前」——这种备份正是最值钱的。
+    - `saveChatConditional` 加了 60 秒硬超时：上传超过 60 秒时它先返回，请求还在后台继续。`slim` / `restoreInPlace` 是 `await saveChat()` 之后立刻看 `S.lastSave` 判断存没存上的，这种情况会误判成「还没存上」（不会丢东西，只是不自动重读）。压缩后一般传不了 60 秒，先不动。
+    新版本发布后：重搭环境、跑全部脚本；自检（1.2.13）就是为了万一没人跑测试时也能发现。

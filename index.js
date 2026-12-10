@@ -12,7 +12,7 @@
  */
 
 const EXT = 'chat_anchor';
-const VERSION = '1.2.12'; // 和 manifest.json 保持一致（测试会核对）
+const VERSION = '1.2.13'; // 和 manifest.json 保持一致（测试会核对）
 const TAG = '[小锚]';
 const DB_NAME = 'ST_ChatAnchor';
 const DB_VER = 1;
@@ -55,6 +55,10 @@ const S = {
     retrySlow: [60000, 120000, 300000],    // 还不行且是临时故障：按这个间隔慢慢试，最后一个值一直用下去
     saveToast: null,                       // 一直没存上时挂着的那条提示 { key, el }
     loading: new Map(),                    // key -> 正在进行的读取请求数（读取期间的空聊天不许存，也不自己发起保存）
+    // 守门自检：小锚还看不看得到酒馆的读取和保存（见 noteSeen / checkLoadSeen / expectSave）
+    watch: { loads: 0, saves: 0, loadSeen: new Set(), prevKey: undefined, loadBad: 0, saveSeenAt: 0, lastArm: 0, saveTimer: null, saveBad: 0, warn: { load: false, save: false }, toast: { load: null, save: null } },
+    watchWaitMs: 20000,                    // 用户发了消息以后，等这么久再看有没有见到那次保存
+    stVersion: '',                         // 酒馆版本（复制记录时带上）
     slimHint: null,                        // 「当前」页瘦身提示的缓存 { sig, at, bytes, parts }
     slimHintMin: 1048576,                  // 老楼里可清的超过这么多才在「当前」页提示
     msgCache: new WeakMap(),               // 消息对象 -> { fp, hash, sig, len }：大聊天只重算变过的楼
@@ -398,6 +402,7 @@ async function onChatChanged() {
     clearTimeout(S.timer); S.timer = null;
     const info = currentChat();
     const count = ctx().chat.length; // 先同步记下楼数，后面都是异步
+    try { checkLoadSeen(info); } catch (e) { warn(e); }
     for (const k of [...S.poison.keys()]) if (!info || k !== info.key) S.poison.delete(k);
     if (S.saveToast && S.saveToast.key !== info?.key) clearSaveToast();
     S.slimHint = null;
@@ -634,11 +639,117 @@ function saveBannerHtml() {
         <div class="ca-banner-acts"><div class="menu_button" data-act="save-now">现在再存一次</div></div></div>`;
 }
 
+// ───────────────────────── 守门自检：小锚还看得到酒馆的读取和保存吗 ─────────────────────────
+// 守门、补存、压缩都靠包住 fetch、认出 /api/chats/get 和 /api/chats/save。酒馆哪天换了地址、换了发请求的办法，
+// 或者别的扩展接管了 fetch，小锚就成了摆设，而且不会有任何报错。所以自己核对：
+// - 换了聊天（CHAT_CHANGED 时聊天键变了），却没看到这个聊天的读取请求，连续 2 次 → 读取这头看不到了；
+// - 用户发了消息（MESSAGE_SENT，酒馆每次都会保存），却没看到这个聊天的保存请求，连续 3 次 → 保存这头看不到了，
+//   或者酒馆自己的保存卡住了（它的保存锁没放开时，之后的保存会悄悄跳过）。
+// 一看到对应的请求就恢复。启动后的第一次、同一个聊天的重读、别的扩展手动发的 CHAT_CHANGED 都不算。
+
+/** fetch 包装里每认出一个读取 / 保存请求就记一笔 */
+function noteSeen(info) {
+    const w = S.watch;
+    if (info.op === 'load') { w.loads++; w.loadSeen.add(info.key); return; }
+    w.saves++;
+    if (info.key && info.key === info.cur) { w.saveSeenAt = Date.now(); w.saveBad = 0; if (w.warn.save) setWatchWarn('save', false); }
+}
+
+/** CHAT_CHANGED 时调：这次换聊天，之前有没有看到它的读取请求 */
+function checkLoadSeen(info) {
+    const w = S.watch;
+    const key = info?.key ?? null;
+    const prev = w.prevKey;
+    const seen = !!key && w.loadSeen.has(key);
+    w.prevKey = key;
+    w.loadSeen.clear();
+    if (!key || prev === undefined || prev === key) return;
+    if (seen) { w.loadBad = 0; if (w.warn.load) setWatchWarn('load', false); }
+    else if (++w.loadBad >= 2) setWatchWarn('load', true);
+}
+
+/**
+ * 用户发了消息：酒馆会保存（打字发送是先存再发事件，/send 是先发事件再存）。
+ * 所以不看先后，只看「上一次核对的那条消息之后，有没有见过这个聊天的保存请求」，并留一点时间给后一种顺序。
+ */
+function expectSave() {
+    const w = S.watch;
+    const key = currentChat()?.key;
+    if (!key || w.saveTimer) return;
+    const since = w.lastArm;
+    w.lastArm = Date.now();
+    w.saveTimer = setTimeout(() => {
+        w.saveTimer = null;
+        try {
+            if (currentChat()?.key !== key) return;
+            if (w.saveSeenAt > 0 && w.saveSeenAt >= since) { w.saveBad = 0; if (w.warn.save) setWatchWarn('save', false); }
+            else if (++w.saveBad >= 3) setWatchWarn('save', true);
+        } catch (e) { warn(e); }
+    }, S.watchWaitMs);
+}
+
+function setWatchWarn(kind, on) {
+    const w = S.watch;
+    if (w.warn[kind] === on) return;
+    w.warn[kind] = on;
+    try { if (w.toast[kind]) globalThis.toastr?.clear?.(w.toast[kind]); } catch { /* 已经消失 */ }
+    w.toast[kind] = null;
+    if (on) {
+        logEvent('自检', kind === 'load' ? `连续 ${w.loadBad} 次换聊天，小锚都没看到酒馆的读取请求，守门现在不起作用` : `连续 ${w.saveBad} 次发消息，小锚都没看到酒馆往服务器保存`);
+        try {
+            w.toast[kind] = globalThis.toastr?.warning?.(kind === 'load' ? '小锚没看到酒馆读取聊天的请求，守门现在不起作用。点这里看怎么办。' : '小锚没看到酒馆往服务器保存。点这里看怎么办。', '小锚',
+                { timeOut: 0, extendedTimeOut: 0, onclick: () => { w.toast[kind] = null; openPanel('cur'); } }) || null;
+        } catch { /* 没有 toastr 也不影响 */ }
+    } else {
+        logEvent('自检', kind === 'load' ? '又看到读取请求了，守门恢复正常' : '又看到保存请求了，恢复正常');
+    }
+    updateSaveBanner();
+}
+
+function watchBannerHtml() {
+    const w = S.watch;
+    let html = '';
+    if (w.warn.load) {
+        html += `<div class="ca-banner" data-watch-banner="load"><b>小锚没看到酒馆读取聊天的请求，守门现在不起作用。</b>
+        <div>连着几次换聊天都没看到。这种时候聊天万一没读出来，小锚拦不住开场白盖掉存档。快照、掉楼提醒和恢复照常可用。</div>
+        <div>多半是酒馆更新后换了读取的办法，或者别的扩展接管了网络请求。</div>
+        <div>怎么办：把小锚更新到最新版。还是这样，就到「记录」页点「复制记录」，发给做小锚的人。</div></div>`;
+    }
+    if (w.warn.save) {
+        html += `<div class="ca-banner" data-watch-banner="save"><b>连着几次发消息，小锚都没看到酒馆往服务器保存。</b>
+        <div>要么酒馆的保存卡住了，这段时间的内容没存到服务器；要么酒馆更新后换了保存的办法，小锚看不到了，补存和压缩不起作用。</div>
+        <div>怎么办：先点右上角「立即快照」。看看酒馆有没有没处理的弹窗。还不行就刷新页面，刷新后如果少了内容，用快照恢复。</div>
+        ${settings().enabled ? '<div class="ca-note">这段时间的内容小锚照常存了快照。</div>' : ''}</div>`;
+    }
+    return html;
+}
+
+/** 酒馆的版本。读不到就写未知 */
+async function stVersion() {
+    if (S.stVersion) return S.stVersion;
+    try {
+        const r = await Promise.race([fetch('/version').then(x => (x.ok ? x.json() : null)), sleep(3000).then(() => null)]);
+        if (r?.pkgVersion) S.stVersion = [r.pkgVersion, r.gitBranch, r.gitRevision].filter(Boolean).join(' ');
+    } catch { /* 读不到 */ }
+    return S.stVersion || '未知';
+}
+
+/** 「复制记录」最上面那两行：小锚和酒馆的版本、自检结果、浏览器。排查问题时最先要知道的 */
+async function diagLine() {
+    const w = S.watch;
+    let keep = '';
+    try { const ok = await navigator.storage?.persisted?.(); if (typeof ok === 'boolean') keep = ok ? ' · 浏览器答应长期保留快照' : ' · 浏览器没答应长期保留快照'; } catch { /* 不支持 */ }
+    return `小锚 ${VERSION} · 酒馆 ${await stVersion()} · 自检：看到读取 ${w.loads} 次、保存 ${w.saves} 次${w.warn.load ? '，读取看不到了' : ''}${w.warn.save ? '，保存看不到了' : ''}${keep}\n${navigator.userAgent}`;
+}
+
+/** 面板顶部那一块：一直存不上的横幅 + 自检的横幅 */
+const topBannerHtml = () => saveBannerHtml() + watchBannerHtml();
+
 /** 只改横幅那一块，不重画整个面板（用户可能正在设置页打字） */
 function updateSaveBanner() {
     const slot = P.root?.querySelector('[data-save-slot]');
     if (!slot) return;
-    const html = saveBannerHtml();
+    const html = topBannerHtml();
     if (P.saveHtml !== html) { P.saveHtml = html; slot.innerHTML = html; }
 }
 
@@ -715,6 +826,7 @@ function installFetchGuard() {
         let info = null;
         try { info = classify(input, init); } catch { info = null; }
         if (!info) return orig.apply(this, arguments);
+        try { noteSeen(info); } catch { /* 自检出错不影响请求 */ }
         if (info.op === 'save') {
             let block = false, loading = false;
             try { block = shouldBlock(info); if (!block) block = loading = emptyDuringLoad(info); } catch { block = false; }
@@ -1860,7 +1972,7 @@ async function render() {
     const tabs = [['cur', '当前'], ['all', '全部'], ['srv', '服务器'], ['log', '记录'], ['set', '设置']];
     const scroller = root.closest('.popup-content') || root.parentElement;
     const top = scroller?.scrollTop ?? 0;
-    P.saveHtml = saveBannerHtml();
+    P.saveHtml = topBannerHtml();
     root.innerHTML = `
         <header class="ca-head">
             <div class="ca-title"><i class="fa-solid fa-anchor"></i><span>小锚</span><small class="ca-by" title="由 Claude（Anthropic）和江一起做的">by Claude</small></div>
@@ -2027,7 +2139,7 @@ async function renderLog() {
     const rows = (await dbAll('log')).slice(-150).reverse();
     const head = '<div class="ca-note">读取失败、保存失败、掉楼、恢复都会记在这里。排查问题时点「复制记录」发给帮你看的人。</div><div class="ca-banner-acts"><div class="menu_button" data-act="copy-log">复制记录</div></div>';
     if (!rows.length) return head + '<div class="ca-empty">目前一切正常，没有记录。</div>';
-    return head + '<ul class="ca-log">' + rows.map(r => `<li><time>${fmtDay(r.ts)} ${fmtTime(r.ts)}</time><b class="${/失败|掉楼/.test(r.type) ? 'is-bad' : ''}">${esc(r.type)}</b> ${esc(r.msg)}</li>`).join('') + '</ul>';
+    return head + '<ul class="ca-log">' + rows.map(r => `<li><time>${fmtDay(r.ts)} ${fmtTime(r.ts)}</time><b class="${/失败|掉楼/.test(r.type) || (r.type === '自检' && /没看到/.test(r.msg)) ? 'is-bad' : ''}">${esc(r.type)}</b> ${esc(r.msg)}</li>`).join('') + '</ul>';
 }
 
 async function renderSettings() {
@@ -2046,6 +2158,7 @@ async function renderSettings() {
         + num('days', '按天保留几天', '更早的快照：24 小时内每小时留 1 份，之后每天留 1 份', 1, 60)
         + num('maxChats', '最多保留几个聊天', '超出后清掉最久没动的聊天（有锁定快照的不清）', 3, 200)
         + `<label class="ca-row is-stack"><span><b>忽略这些字段的变化</b><small>别的扩展往消息里写的记账信息（比如 extra.stImageAtelier）单独变了不存快照。逗号分隔；点快照旁的「改了什么」可以直接加。</small></span><input type="text" class="text_pole" data-set="ignore" value="${esc(st.ignore.join(', '))}" placeholder="无"></label>`
+        + `<div class="ca-note" data-watch-line>守门自检：这次打开页面以来，小锚看到酒馆读取聊天 ${S.watch.loads} 次、保存 ${S.watch.saves} 次${S.watch.warn.load || S.watch.warn.save ? '，<b>有异常</b>，见面板顶部的提示' : (S.watch.loads + S.watch.saves ? '，正常' : '。刚打开页面时是 0 属于正常')}。</div>`
         + `<div class="ca-note">现在有 ${chats.length} 个聊天、${snaps} 份快照${usage}。<br>快照存在这台设备的浏览器里：换设备、清除网站数据、卸载 App 后就没有了。重要的聊天请用「导出」另存一份。</div>
         <div class="ca-banner-acts"><div class="menu_button" data-act="wipe">清空全部快照</div></div>
         <div class="ca-note ca-foot" data-version="${VERSION}">小锚 ${VERSION} · 由 Claude（Anthropic）和江一起做的</div>`;
@@ -2101,7 +2214,7 @@ async function onPanelClick(e) {
     }
     if (act === 'copy-log') {
         const rows = (await dbAll('log')).slice(-150);
-        const text = rows.map(r => `${new Date(r.ts).toLocaleString()} [${r.type}] ${r.msg}`).join('\n') || '（没有记录）';
+        const text = `${await diagLine()}\n\n` + (rows.map(r => `${new Date(r.ts).toLocaleString()} [${r.type}] ${r.msg}`).join('\n') || '（没有记录）');
         try { await navigator.clipboard.writeText(text); toast('success', '记录已复制。'); }
         catch { await c.callGenericPopup(Object.assign(document.createElement('textarea'), { className: 'text_pole ca-preview', value: text, readOnly: true }), c.POPUP_TYPE.TEXT, '', { wide: true, okButton: '关闭' }); }
         return;
@@ -2224,7 +2337,7 @@ function start() {
     on(ev.CHAT_CHANGED, () => { onChatChanged().catch(warn); });
     // 事件带的楼号记成"脏"，下次快照一定重算那一楼（MESSAGE_SWIPE_DELETED 传的是对象，MESSAGE_DELETED 传的是新楼数所以单独处理）
     const mark = id => { const n = Number(id && typeof id === 'object' ? id.messageId : id); if (Number.isInteger(n) && n >= 0) S.dirty.add(n); };
-    on(ev.MESSAGE_SENT, id => { mark(id); schedule(300); });
+    on(ev.MESSAGE_SENT, id => { mark(id); schedule(300); try { expectSave(); } catch (e) { warn(e); } });
     for (const name of [ev.MESSAGE_RECEIVED, ev.GENERATION_ENDED, ev.GENERATION_STOPPED, ev.MESSAGE_EDITED, ev.MESSAGE_UPDATED,
         ev.MESSAGE_SWIPED, ev.MESSAGE_SWIPE_DELETED, ev.MESSAGE_REASONING_EDITED, ev.MESSAGE_REASONING_DELETED]) {
         on(name, id => { mark(id); schedule(1200); });
@@ -2264,7 +2377,7 @@ globalThis.ChatAnchor = {
     list: async key => snapsOf(key || currentChat()?.key),
     stats: async () => ({ chats: (await dbAll('chats')).length, snaps: (await dbAll('snaps')).length, blobs: (await blobKeysOf(currentChat()?.key)).length }),
     log: () => dbAll('log'),
-    diff: diffSnaps, loadSnapData, getSnap, checkup, checkupText, slim, slimPlan: opts => slimPlan(ctx().chat, opts), quickSlim, explainSave, canSaveNow,
+    diff: diffSnaps, loadSnapData, getSnap, checkup, checkupText, slim, slimPlan: opts => slimPlan(ctx().chat, opts), quickSlim, explainSave, canSaveNow, diag: diagLine,
     legacy: { list: legacyList, importAsNew: legacyImport, exportFile: legacyExport },
     server: { list: serverBackups, restore: serverRestore, keyOf: backupKeyOf, sha256: sha256Hex },
     state: S,
