@@ -13,7 +13,6 @@ t1_rootcause.py — 不装小锚时复现丢楼根因。
   场景 4  响应体下到一半断了 / JSON 不完整：response.json() 抛错，进 catch，和场景 1 一样。
 """
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -46,8 +45,8 @@ def main():
         C.section('场景 1：reloadCurrentChat 时读取请求断网')
         f = L.Fault(pg, '**/api/chats/get', mode='abort')
         L.ev(pg, 'ctx.reloadCurrentChat().catch(() => {});')
-        L.wait_js(pg, 'ctx.chat.length <= 1', timeout=20000)
-        time.sleep(2.5)
+        L.wait_js(pg, 'ctx.chat.length === 1', timeout=20000)
+        pg.wait_for_timeout(2500)
         f.remove()
         C.ok(f.hits >= 1, '读取请求确实失败了', f'hits={f.hits}')
         C.ok(L.chat_len(pg) == 1, '页面上只剩开场白 1 楼', f'len={L.chat_len(pg)}')
@@ -60,8 +59,8 @@ def main():
         C.ok(L.chat_len(pg) == 301, '重新写回 301 楼并打开')
         f = L.Fault(pg, '**/api/chats/get', mode=502, body='<html><body>502 Bad Gateway</body></html>')
         L.ev(pg, 'ctx.openCharacterChat(arg).catch(() => {});', NAME)
-        L.wait_js(pg, 'ctx.chat.length <= 1', timeout=20000)
-        time.sleep(2.5)
+        L.wait_js(pg, 'ctx.chat.length === 1', timeout=20000)
+        pg.wait_for_timeout(2500)
         f.remove()
         C.ok(L.chat_len(pg) == 1, '页面上只剩开场白 1 楼', f'len={L.chat_len(pg)}')
         C.ok(L.floors(NAME) == 1, '磁盘上的 301 楼存档又被覆盖成 1 楼', f'floors={L.floors(NAME)}')

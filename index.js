@@ -12,7 +12,7 @@
  */
 
 const EXT = 'chat_anchor';
-const VERSION = '1.2.15'; // 和 manifest.json 保持一致（测试会核对）
+const VERSION = '1.2.16'; // 和 manifest.json 保持一致（测试会核对）
 const TAG = '[小锚]';
 const DB_NAME = 'ST_ChatAnchor';
 const DB_VER = 1;
@@ -517,7 +517,8 @@ function classify(input, init) {
             if (m) key = 'g|' + JSON.parse(m[1]);
         } else {
             const m1 = /"file_name":("(?:[^"\\]|\\.)*")/.exec(body.slice(0, 3000));
-            const m2 = /"avatar_url":("(?:[^"\\]|\\.)*")(?:,"force":(?:true|false))?\}$/.exec(body.slice(-800));
+            // avatar_url 后面跟着几个开关：旧酒馆只有 force，1.20 起多了 new_chat，以后再加也认得
+            const m2 = /"avatar_url":("(?:[^"\\]|\\.)*")(?:,"\w+":(?:true|false|null|-?\d+))*\}$/.exec(body.slice(-800));
             if (m1 && m2) key = `c|${JSON.parse(m2[1])}|${JSON.parse(m1[1])}`;
         }
     }

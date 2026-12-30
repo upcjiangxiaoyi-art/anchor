@@ -1,8 +1,8 @@
 """
-t10_load_popup.py — 读取失败时屏幕上只有一个弹窗（1.2.15）。
+t10_load_popup.py — 跟上酒馆 1.20 的改动：读取失败时屏幕上只有一个弹窗（1.2.15），认得出保存的是哪个聊天（1.2.16）。
 
 酒馆 1.20 起读取失败会自己弹窗、点了确定就刷新页面，刷新前读取和保存都锁着。小锚要让位，只挂一条中文提示。
-按跑着的酒馆版本选一半跑：
+弹窗部分按跑着的酒馆版本选一半跑，认聊天的部分两种都跑：
   ≥ 1.20：角色聊天和群聊的五条失败路径，都只有酒馆那一个弹窗；刷新得慢也不冒出第二个；刷新后聊天完整、保存正常。
   < 1.20：群聊断网时屏幕上正好开着别的弹窗 → 等它关了再弹小锚自己的；等的时候已经读回来了就不弹。
 """
@@ -119,6 +119,53 @@ def old_st(pg, C, gid):
     C.ok(len(ds) == 1 and not pg.evaluate(DIALOGS) and not any('先点掉屏幕上的弹窗' in t for t in toasts(pg)), '不再弹窗，提示也收起来', str(pg.evaluate(DIALOGS)))
 
 
+def save_owner(pg, C):
+    """1.20 的保存请求体结尾多了 new_chat，1.2.15 及以前认不出文件名，别的文件的保存全算到当前聊天头上"""
+    C.section('保存算在哪个聊天头上')
+    L.write_chat(NAME, N)
+    open_current(pg, 'c', None)
+    key = f'c|{L.CHAR_AVATAR}|{NAME}'
+    n0 = L.floors(NAME)
+    pg.evaluate('() => { ChatAnchor.state.lastSave.clear(); ChatAnchor.state.retryQuick = [6000]; }')
+    names = []
+
+    def only_current_fails(route, request):  # 当前聊天一直存不上，别的文件能存上
+        name = json.loads(request.post_data_buffer.decode('utf-8'))['file_name']
+        names.append(name)
+        route.fulfill(status=500, body='x') if name == NAME else route.continue_()
+    pg.route('**/api/chats/save', only_current_fails)
+    t0 = pg.evaluate('() => Date.now()')
+    L.ev(pg, "await ctx.executeSlashCommandsWithOptions('/send 这条先存不上');")
+    pg.wait_for_timeout(800)
+    L.ev(pg, "await ctx.executeSlashCommandsWithOptions('/checkpoint-create mesId=5 存档点甲');")
+    pg.wait_for_timeout(800)
+    st = pg.evaluate('() => Object.fromEntries([...ChatAnchor.state.lastSave].map(([k, v]) => [k, v.ok]))')
+    lg = [r['msg'] for r in L.ca_log(pg) if r['ts'] >= t0]
+    C.ok('存档点甲' in names and st == {key: False, f'c|{L.CHAR_AVATAR}|存档点甲': True}, '存档点存上了、当前聊天没存上，各记各的', str((names, st)))
+    C.ok(not any('补存成功' in m for m in lg), '没有把存档点存成功当成当前聊天补存成功', str(lg))
+    pg.unroute('**/api/chats/save', only_current_fails)
+    for _ in range(30):
+        if L.floors(NAME) == n0 + 1:
+            break
+        pg.wait_for_timeout(500)
+    C.ok(L.floors(NAME) == n0 + 1, '服务器好了以后，当前聊天照样自动补存上', f'{L.floors(NAME)} / {n0 + 1}')
+
+    # 切聊天、新聊天还在读的时候，上一个聊天的保存才发出来：不能当成新聊天的空保存拦掉
+    pg.route('**/api/chats/save', lambda route: route.fulfill(status=200, body='{"ok":true}'))
+    L.write_chat('popup-next', N)
+    hold = L.Hold(pg, '**/api/chats/get')
+    L.ev(pg, "ctx.openCharacterChat('popup-next').catch(() => {});")
+    pg.wait_for_function('() => ChatAnchor.state.loading.size > 0', timeout=10000)
+    r = L.ev(pg, """const send = async (file, tail) => (await fetch('/api/chats/save', { method: 'POST', body: `{"ch_name":"x","file_name":"${file}","chat":[{}],"avatar_url":"${arg.av}"${tail}}` })).status;
+        const out = { len: ctx.chat.length };
+        for (const [k, tail] of [['1.19', ',"force":false'], ['1.20', ',"force":false,"new_chat":false'], ['以后', ',"force":false,"new_chat":true,"abc":null,"n":3']]) out[k] = [await send(arg.prev, tail), await send('popup-next', tail)];
+        return out;""", {'av': L.CHAR_AVATAR, 'prev': NAME})
+    hold.remove()
+    L.wait_js(pg, f'ctx.chat.length === {N}')
+    pg.unroute('**/api/chats/save')
+    C.ok(r == {'len': 0, '1.19': [200, 409], '1.20': [200, 409], '以后': [200, 409]}, '新聊天还在读取时：上一个聊天的保存放行，新聊天的空保存照拦，结尾再加别的开关也认得', str(r))
+
+
 def main():
     L.require_st()
     OUT.mkdir(exist_ok=True)
@@ -138,6 +185,7 @@ def main():
         ver = pg.evaluate('async () => (await (await fetch("/version")).json()).pkgVersion')
         print(f'    酒馆 {ver}', flush=True)
         (new_st if tuple(int(x) for x in ver.split('.')[:2]) >= (1, 20) else old_st)(pg, C, gid)
+        save_owner(pg, C)
         C.ok(not [t for ty, t in con.lines if ty == 'warning' and '[小锚]' in t], '小锚全程没有输出过警告')
         b.close()
     return C.done()
