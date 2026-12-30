@@ -12,7 +12,7 @@
  */
 
 const EXT = 'chat_anchor';
-const VERSION = '1.2.13'; // 和 manifest.json 保持一致（测试会核对）
+const VERSION = '1.2.14'; // 和 manifest.json 保持一致（测试会核对）
 const TAG = '[小锚]';
 const DB_NAME = 'ST_ChatAnchor';
 const DB_VER = 1;
@@ -62,7 +62,7 @@ const S = {
     slimHint: null,                        // 「当前」页瘦身提示的缓存 { sig, at, bytes, parts }
     slimHintMin: 1048576,                  // 老楼里可清的超过这么多才在「当前」页提示
     msgCache: new WeakMap(),               // 消息对象 -> { fp, hash, sig, len }：大聊天只重算变过的楼
-    gzipAbove: 4 * 1048576,                // 保存请求体超过这个字节数就由小锚压缩（酒馆自己只压 8 MB 以下的）
+    gzipAbove: 4 * 1048576,                // 保存请求体达到这个字节数（UTF-8，不是字数）就由小锚压缩（酒馆自己只压 8 MB 以下的）
     gzipBroken: false,                     // 服务器不认压缩的请求体：这个会话内不再压
     gzipLogged: new Set(),                 // 每个聊天只记一次「已压缩」
     dirty: new Set(),                      // 酒馆事件报过的楼号，下次快照必须重算
@@ -819,6 +819,44 @@ function retryIfFailing(why) {
     serverReachable().then(ok => { if (ok && canSaveNow(key)) return ctx().saveChat(); }).catch(warn);
 }
 
+/**
+ * 字符串发出去有没有 limit 个字节（UTF-8）。中文一个字 3 字节，不能拿字数当字节数。
+ * 一个字占 1–3 字节，所以绝大多数请求看字数就能判断；只有夹在中间的才真的数一遍（最多 limit 个字，几 MB）。
+ * 数不出来（内存不够之类）按没到算：原样发，不能因为它让保存失败。
+ */
+function utf8AtLeast(str, limit) {
+    if (str.length >= limit) return true;
+    if (str.length * 3 < limit) return false;
+    try { return new Blob([str]).size >= limit; } catch { return false; }
+}
+
+/**
+ * 把一大段文字压成 gzip，返回 { bytes: 压缩前的字节数, gz }。
+ * 切成小块，边编码边压，不在内存里攒一份几十 MB 的编码结果；每块之间让出一次主线程，手机上压的时候页面不会卡住几秒。
+ * 让出用 MessageChannel：setTimeout 切到后台会被浏览器拖成一秒一次，正好赶上切后台前的那次保存。
+ */
+async function gzipText(str) {
+    const enc = new TextEncoder(), { port1, port2 } = new MessageChannel();
+    const breathe = () => new Promise(r => { port1.onmessage = r; port2.postMessage(0); });
+    let pos = 0, bytes = 0;
+    const src = new ReadableStream({
+        async pull(ctrl) {
+            if (pos >= str.length) { ctrl.close(); return; }
+            await breathe();
+            let end = Math.min(str.length, pos + 131072);
+            if (end < str.length && (str.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--; // 别把一个 Emoji 切成两半
+            const part = enc.encode(str.slice(pos, end));
+            pos = end;
+            bytes += part.length;
+            ctrl.enqueue(part);
+        },
+    });
+    try {
+        const gz = new Uint8Array(await new Response(src.pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+        return { bytes, gz };
+    } finally { port1.close(); }
+}
+
 function installFetchGuard() {
     if (globalThis.__chatAnchorFetch) return;
     const orig = globalThis.fetch;
@@ -898,15 +936,14 @@ function installFetchGuard() {
     async function sendSave(self, args, input, init, info) {
         const body = init?.body;
         const limit = Number(S.gzipAbove) || 4 * 1048576;
-        if (!settings().gzipSaves || S.gzipBroken || typeof body !== 'string' || body.length < limit || typeof CompressionStream !== 'function') return orig.apply(self, args);
+        if (!settings().gzipSaves || S.gzipBroken || typeof body !== 'string' || typeof CompressionStream !== 'function' || !utf8AtLeast(body, limit)) return orig.apply(self, args);
         let gzInit, before, after;
         try {
-            const bytes = new TextEncoder().encode(body);
-            const gz = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+            const { bytes, gz } = await gzipText(body);
             const headers = new Headers(init.headers || {});
             headers.set('Content-Encoding', 'gzip');
             gzInit = { ...init, headers, body: gz };
-            before = bytes.length; after = gz.length;
+            before = bytes; after = gz.length;
         } catch (e) { warn('压缩保存请求失败，原样发送', e); return orig.apply(self, args); }
         if (!S.gzipLogged.has(info.key)) { S.gzipLogged.add(info.key); logEvent('压缩', `「${nameOf(info.key)}」的保存请求 ${fmtSize(before)} → ${fmtSize(after)}，由小锚压缩后发送`); }
         const r = await orig.call(self, input, gzInit);
@@ -1276,8 +1313,43 @@ async function showCheckup(d) {
 
 // ───────────────────────── 瘦身：卸掉老楼身上酒馆格式留下的包袱 ─────────────────────────
 // 只动最近 N 楼以前的楼。默认只清两样零信息损失的：swipes 里只有当前正文那一份副本（酒馆给每条 AI 回复都存一份，
-// 和 mes 一模一样）连带 swipe_info，以及老楼的思维链。真正的备选回复默认不清。别的扩展写的 extra.* 一个字不碰。
+// 和 mes 一模一样，见 isDupSwipe）连带 swipe_info，以及老楼的思维链。真正的备选回复默认不清。别的扩展写的 extra.* 一个字不碰。
 const SLIM_KEEP = 50;
+
+/**
+ * swipe_info[0].extra 里这几项和楼里的不一样也不算「独有的数据」。它们是酒馆自己的，酒馆以楼里的为准，下次滑动就拿楼里的盖掉。
+ * 而且本来就常常不一样：编辑后重数的 token；以前瘦身清过思维链、但当时还显示着所以副本没动的楼，那里会剩一份旧的思维链。
+ */
+const SWIPE_INFO_STALE = new Set(['reasoning', 'reasoning_duration', 'reasoning_type', 'token_count']);
+
+/** 两个值存进文件后是不是一样（逐项比，一有不同就停，不拼 JSON 字符串） */
+function sameValue(a, b) {
+    if (typeof a?.toJSON === 'function') a = a.toJSON(); // 刚生成的楼里时间还是 Date 对象
+    if (typeof b?.toJSON === 'function') b = b.toJSON();
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(k => k in b && sameValue(a[k], b[k]));
+}
+
+/**
+ * 这楼的 swipes 是不是纯粹的重复副本，删了不丢任何东西：恰好一条、是字符串、和正文一字不差，swipe_id 没指到别处，
+ * swipe_info 里也没有楼里找不到的东西（别的扩展可能把数据只写在那里）。拿不准的一律算不是。
+ * 正文和副本不一样很常见：酒馆流式回复是先存副本再通知扩展，扩展收到通知后改的只有正文。
+ * 算计划、预览、动手前的复核都用这一个判断。
+ */
+function isDupSwipe(m) {
+    if (!Array.isArray(m?.swipes) || m.swipes.length !== 1 || typeof m.mes !== 'string' || m.swipes[0] !== m.mes) return false;
+    if (m.swipe_id != null && m.swipe_id !== 0) return false;
+    if (m.swipe_info == null) return true;
+    if (!Array.isArray(m.swipe_info) || m.swipe_info.length > 1) return false;
+    const plain = x => typeof x === 'object' && !Array.isArray(x);
+    const info = m.swipe_info[0];
+    if (info == null) return true;
+    if (!plain(info) || !Object.keys(info).every(k => k === 'extra' || info[k] == null || sameValue(info[k], m[k]))) return false;
+    if (info.extra == null) return true;
+    return plain(info.extra) && Object.keys(info.extra).every(k => info.extra[k] == null || SWIPE_INFO_STALE.has(k) || sameValue(info.extra[k], m.extra?.[k]));
+}
 
 // 「标签段落」：很多预设让模型把思考过程写在正文里，用 <灵魂梳理>…</灵魂梳理> 这类自定义标签包起来。酒馆没把它们当思维链
 // （除非推理格式里正好设了这对前后缀），所以它们算正文，体检里也归在正文。瘦身可以按用户填的标签名把老楼里的整段去掉。
@@ -1362,18 +1434,22 @@ async function slimPlan(msgs, { keepRecent = SLIM_KEEP, dropDup = true, dropReas
     const from = Math.min(end, Number.isInteger(shown) ? shown : shownFrom(msgs.length));
     const per = new Map(names.map(x => [x, { name: x, floors: 0, count: 0, bytes: 0, ex: null }]));
     const plan = { total: msgs.length, keepRecent, end, shown: from,
-        dup: { floors: 0, bytes: 0, skipped: 0 }, alt: { floors: 0, bytes: 0, count: 0 }, reasoning: { floors: 0, bytes: 0 },
+        dup: { floors: 0, bytes: 0, skipped: 0, differ: 0 }, alt: { floors: 0, bytes: 0, count: 0 }, reasoning: { floors: 0, bytes: 0 },
         tags: { names, floors: 0, count: 0, bytes: 0, inDup: 0, inAlt: 0, per: [], sample: null }, targets: [], bytes: 0 };
     let t0 = performance.now();
     for (let i = 0; i < end; i++) {
         const m = msgs[i];
         if (!m || typeof m !== 'object') continue;
-        const t = { i, dup: false, alt: false, reasoning: false, tags: false };
-        let sw = ''; // 这楼的 swipes 归哪类：alt 备选，dup 会被「重复副本」删掉，kept 酒馆会补回去所以不动
+        const t = { i, dup: false, alt: false, reasoning: false, tags: false, swBytes: 0, swCount: 0 };
+        let sw = ''; // 这楼的 swipes 归哪类：alt 备选，dup 会被「重复副本」删掉，kept 留着不动（酒馆会补回去，或者和正文不一样）
         if (Array.isArray(m.swipes)) {
-            if (m.swipes.length > 1) { sw = 'alt'; plan.alt.floors++; plan.alt.count += m.swipes.length - 1; plan.alt.bytes += size(m.swipes) + size(m.swipe_info) + 24; t.alt = dropAlternates; }
-            else if (i < from) { sw = 'dup'; plan.dup.floors++; plan.dup.bytes += size(m.swipes) + size(m.swipe_info) + 24; t.dup = dropDup; }
-            else { sw = 'kept'; plan.dup.skipped++; }
+            if (m.swipes.length > 1) sw = 'alt';
+            else if (i >= from) { sw = 'kept'; plan.dup.skipped++; }
+            else if (isDupSwipe(m)) sw = 'dup';
+            else { sw = 'kept'; plan.dup.differ++; }
+            if (sw !== 'kept') t.swBytes = size(m.swipes) + size(m.swipe_info) + 24;
+            if (sw === 'alt') { t.swCount = m.swipes.length - 1; plan.alt.floors++; plan.alt.count += t.swCount; plan.alt.bytes += t.swBytes; t.alt = dropAlternates; }
+            if (sw === 'dup') { plan.dup.floors++; plan.dup.bytes += t.swBytes; t.dup = dropDup; }
         }
         if (m.extra && typeof m.extra === 'object' && (m.extra.reasoning || m.extra.reasoning_duration != null)) {
             plan.reasoning.floors++; plan.reasoning.bytes += size(m.extra.reasoning) + size(m.extra.reasoning_duration) + size(m.extra.reasoning_type) + 40; t.reasoning = dropReasoning;
@@ -1425,9 +1501,14 @@ async function slim(opts = {}) {
     const msgs = ctx().chat;
     if (msgs.length !== plan.total) throw new Error(msgs.length ? '聊天在这期间变了，已取消瘦身，请再点一次' : '聊天正在重新读取，等它读完再瘦身');
     const re = tagRegex(plan.tags.names);
+    let applied = 0;
     for (const t of plan.targets) {
         const m = msgs[t.i];
         if (!m || typeof m !== 'object') continue;
+        // 算计划、存快照要好几秒，这期间这楼可能被改过：动手前再认一次，不再符合的留着，从统计里减掉
+        if (t.dup && !isDupSwipe(m)) { t.dup = false; plan.dup.floors--; plan.dup.bytes -= t.swBytes; plan.dup.differ++; }
+        if (t.alt && !(Array.isArray(m.swipes) && m.swipes.length > 1)) { t.alt = false; plan.alt.floors--; plan.alt.count -= t.swCount; plan.alt.bytes -= t.swBytes; }
+        if (t.dup || t.alt || t.reasoning || t.tags) applied++;
         if (t.dup || t.alt) { delete m.swipes; delete m.swipe_info; delete m.swipe_id; }
         if (t.reasoning && m.extra) { delete m.extra.reasoning; delete m.extra.reasoning_duration; delete m.extra.reasoning_type; }
         if (t.tags && re) {
@@ -1436,6 +1517,8 @@ async function slim(opts = {}) {
             if (Array.isArray(m.swipes)) m.swipes = m.swipes.map(one => stripTagBlocks(one, re)?.out ?? one);
         }
     }
+    if (!applied) return { ...plan, bytes: 0, applied: 0, saved: null };
+    plan.bytes = slimBytes(plan, { dup: dropDup, reasoning: dropReasoning, alt: dropAlternates, tags: dropTags });
     S.forceFull = true; // 老楼变了，下一次快照全量重算
     S.slimHint = null;
     const t0 = Date.now();
@@ -1450,7 +1533,7 @@ async function slim(opts = {}) {
     if (dropAlternates && plan.alt.count) parts.push(`备选回复 ${plan.alt.count} 条`);
     if (dropTags && plan.tags.floors) parts.push(`正文里的 ${plan.tags.names.map(x => `<${x}>`).join(' ')} 段落 ${plan.tags.floors} 楼`);
     logEvent('瘦身', `「${info.chatName}」清掉约 ${fmtSize(plan.bytes)}：${parts.join('、')}；最近 ${keepRecent} 楼没动${saved ? '' : '（服务器保存未确认）'}`);
-    return { ...plan, applied: plan.targets.length, saved };
+    return { ...plan, applied, saved };
 }
 
 /** 一段长文字掐头去尾，给人看个大概 */

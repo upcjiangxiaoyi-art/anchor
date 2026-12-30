@@ -1,6 +1,6 @@
 # 小锚（st-chat-anchor）交接
 
-SillyTavern 第三方扩展，防丢楼。v1.0–1.2.0 在 claude.ai 里写完；v1.2.1 起在 Claude Code 里继续。测试在原版 ST 上跑，`tests/run.sh` 一键起酒馆、跑全部脚本（见下面「测试」）。到 1.2.12 为止用的是 1.19.0（release 分支，提交 06bde93）；2026-12-10 起换成当时最新的 **1.19.1**（提交 82b64a4，2026-11-19 发布），全部脚本通过。
+SillyTavern 第三方扩展，防丢楼。v1.0–1.2.0 在 claude.ai 里写完；v1.2.1 起在 Claude Code 里继续。测试在原版 ST 上跑，`tests/run.sh` 一键起酒馆、跑全部脚本（见下面「测试」）。到 1.2.12 为止用的是 1.19.0（release 分支，提交 06bde93）；2026-12-10 起换成当时最新的 **1.19.1**（提交 82b64a4，2026-11-19 发布），全部脚本通过。**2026-12-30 酒馆已经是 1.20.2，它自己修掉了丢楼根因**，见「没做和没验证的」第 14 条；回归以 1.19.1 为准（根因还在，守门的测试才有意义）。
 
 用户：江。用中文沟通，主要在 iPhone 上用酒馆。她和她的用户长期丢楼，旧插件「聊天记录快速恢复」（作者已弃坑）救不回来。
 
@@ -98,7 +98,10 @@ t3 的 M1b、M10、M10b、M23–M32 测这些。
 - 「设置」页第一行写着这次打开页面以来看到读取、保存各几次（`[data-watch-line]`）。「复制记录」最上面多两行 `diagLine()`：小锚版本、酒馆版本（`stVersion()` 读 `/version`）、自检计数、浏览器答没答应长期保留快照（`navigator.storage.persisted()`）、UA。
 - t3 的 P 组：从一个 iframe 里拿没被包过的 fetch，让聊天相关的请求绕过小锚，模拟「别的脚本接管了 fetch」。t6、t7 结尾各有一项「自检全程没有误报」。
 
-**大请求体自动压缩**（v1.2.7）：2026-11-08 用户的保存全部 413——上个月改的 nginx 500m 被重置回 50m（1Panel 会重写 nginx.conf），聊天刚过 50 MiB。酒馆自己的 `compressRequest` 只压 `minPayloadSize`（256kb）到 `maxPayloadSize`（**默认 8mb**）之间的请求体，且 worker 3 秒超时，所以几十 MB 的聊天一直裸着发。服务器端是 `bodyParser.json({ limit: '500mb' })`，`inflate` 默认开，无条件接受 `Content-Encoding: gzip`。于是守门的保存分支改走 `sendSave()`：请求体是字符串（酒馆没压过）且超过 `S.gzipAbove`（4 MiB）就用 `CompressionStream('gzip')` 压一遍再发，头里加 `Content-Encoding: gzip`（`classify` 在压缩前已经从字符串里拿到了文件名）；服务器回 400/415 且不是 integrity 错误 → 置 `S.gzipBroken`，原样重发一次，之后不再压；任何异常都原样发。设置 `gzipSaves` 默认开。本机 43.3 MB 的测试聊天：压到 4.7 MB，压缩 + 本地上传共 1.5 秒（测试文本重复度高，真实聊天估计压到 15–25%）。注意「恢复成新聊天」走 multipart 的 `/api/chats/import`，压不了，大聊天在反代限制没放开前只能用「覆盖当前聊天」。
+**v1.2.14：副本要核对过才算副本**（用户拿 GPT 审源码的结论来，要求独立核实后修）。之前 `swipes.length <= 1` 就当成重复副本删掉。真实酒馆里就会不一致：流式回复在 `finalizeIntermediaryMessage` 里先 `syncMesToSwipe` 再发 `MESSAGE_RECEIVED`，扩展收到事件后改的只有 `mes`（用假模型接口在 1.19.1 和 1.20.2 上都复现了；非流式是先发事件再同步，没这个问题；界面里手动编辑酒馆会同步，也没问题）。现在 `isDupSwipe(m)`：恰好一条、是字符串、和 `mes` 严格相等；`swipe_id` 没有或是 0；`swipe_info` 没有、是空的，或者只有一条且里面每一项都能在楼里找到一样的（`sameValue` 逐项比，不拼 JSON）。`SWIPE_INFO_STALE`（思维链三项、token 数）不一样也放行：那是酒馆自己的，它以楼里的为准、下次滑动就覆盖；而且以前瘦身清过思维链、当时还在显示范围里的楼，swipe_info 里会剩一份旧思维链，不放行就再也清不掉。其余对不上的整楼 swipes 留着，记进 `plan.dup.differ`（界面上没显示）。`slimPlan` 和 `slim()` 动手前的复核用同一个函数；备选也复核「还是不是多于一条」；没动的从楼数、字节数里减掉，一楼都没动就不保存不重读。留着的副本里有用户点名的标签段落，照清（算在 `tags.bytes` 里）。
+
+**大请求体自动压缩**（v1.2.7，v1.2.14 改过判断和压法，见这段末尾）：2026-11-08 用户的保存全部 413——上个月改的 nginx 500m 被重置回 50m（1Panel 会重写 nginx.conf），聊天刚过 50 MiB。酒馆自己的 `compressRequest` 只压 `minPayloadSize`（256kb）到 `maxPayloadSize`（**默认 8mb**）之间的请求体，且 worker 3 秒超时，所以几十 MB 的聊天一直裸着发。服务器端是 `bodyParser.json({ limit: '500mb' })`，`inflate` 默认开，无条件接受 `Content-Encoding: gzip`。于是守门的保存分支改走 `sendSave()`：请求体是字符串（酒馆没压过）且超过 `S.gzipAbove`（4 MiB）就用 `CompressionStream('gzip')` 压一遍再发，头里加 `Content-Encoding: gzip`（`classify` 在压缩前已经从字符串里拿到了文件名）；服务器回 400/415 且不是 integrity 错误 → 置 `S.gzipBroken`，原样重发一次，之后不再压；任何异常都原样发。设置 `gzipSaves` 默认开。本机 43.3 MB 的测试聊天：压到 4.7 MB，压缩 + 本地上传共 1.5 秒（测试文本重复度高，真实聊天估计压到 15–25%）。注意「恢复成新聊天」走 multipart 的 `/api/chats/import`，压不了，大聊天在反代限制没放开前只能用「覆盖当前聊天」。
+v1.2.14 改了两处。一是判断：之前拿 `body.length`（字数）和 4 MiB 比，中文一个字 3 字节，9 MB 的纯中文都不压；现在 `utf8AtLeast()` 先看字数（字数 ≥ 阈值一定够，字数 × 3 < 阈值一定不够），夹在中间的才用 `new Blob([str]).size` 数一次。二是压法：`gzipText()` 每 131072 个字切一块（不切断代理对），编码一块压一块，块之间用 `MessageChannel` 让出主线程（`setTimeout` 切后台会被拖成一秒一次）。GPT 建议的 `new Blob([body])` 也量了，页面进程的内存和卡顿都没有改善（51 MB、4 倍慢：老写法 +212 MB、最长卡 5.1 秒；Blob +213 MB、5.1 秒；分块不让出 +87 MB、5.9 秒；分块加让出 +88 MB、0.1 秒）。
 
 **恢复**
 - 新聊天：`/api/chats/import`（multipart，文件字段名必须是 `avatar`），再 `openCharacterChat`
@@ -136,7 +139,7 @@ pip install playwright   # Chromium 用 Playwright 自带的，或设 CHROMIUM_P
 # 云端会话里：容器换了以后这些都要重来（克隆、npm install、pip）。先用 add_repo 给 SillyTavern/SillyTavern 开只读，
 # 克隆到它指定的 /home/user/sillytavern/sillytavern；pip 的 playwright 版本要和容器里 node 的 playwright 一致（pip install playwright==<那个版本>）。
 
-# 跑全部（起酒馆 → t1 t3 t4 t5 t6 → 关酒馆）
+# 跑全部（起酒馆 → t1 t3 t4 t5 t6 t9 → 关酒馆）
 ST_DIR=~/st tests/run.sh
 # 只跑一个；KEEP_ST=1 跑完不关酒馆；ST_PORT / ST_DATA / ST_USER 也可改
 ST_DIR=~/st KEEP_ST=1 tests/run.sh t5
@@ -152,6 +155,7 @@ ST_DIR=~/st KEEP_ST=1 tests/run.sh t5
 - `t6_group.py`：群聊根因复现 + 守门（断网、502 两条路径）+ 掉楼 + 两种恢复 + 自检没有误报，34 项，约 3 分钟。用户说群聊优先级低，但代码已经验证过能跑。
 - `t7_compression.py`：酒馆开了 `requestCompression` 时的守门、补存、覆盖恢复，以及酒馆压过的请求体小锚不重复压、自检没有误报，15 项。要另起一个实例：`ST_COMPRESS=1 ST_PORT=8124 ST_DATA=/tmp/st-data2 ST_DIR=~/st tests/run.sh t7`（run.sh 会从 default/config.yaml 生成开了压缩、minPayloadSize 2kb 的配置）。
 - `t8_perf.py`：几千楼的性能基线，只打印数字，阈值很宽。`FLOORS=5000 tests/run.sh t8`。
+- `t9_slim_gzip.py`（1.2.14）：S 一楼一种情况核对副本判断（29 种）、预估字节数、面板 / 对话框 / 一步瘦身的数字、落盘逐楼比对、计划之后被改的楼不动；Z 阈值上下各一字节、中英 Emoji、块边切在 Emoji 中间、解压一致、各种退路、9 MB 中文聊天真实落盘。62 项，约 40 秒。不依赖酒馆的丢楼缺陷，1.19.1 和 1.20.2 都能跑。
 
 注意事项：`/send`、`/sendas`、`/cut` 用来模拟发消息、回复、删楼（走 `ctx.executeSlashCommandsWithOptions`）。角色卡 PNG 里记着「当前聊天名」，酒馆打开角色时按它建聊天，所以导入类检查要按 `ctx.chatId` 核对文件，不能数目录里的文件。toast 会盖住面板顶部的页签，计时的点击要先 `toastr.remove()`。路由回调里不能对 gzip 请求体读 `post_data`（会抛 UnicodeDecodeError，请求就永远不放行）。**路由回调只在 Python 正在调 Playwright 的时候才执行**：还有请求没处理完时要等，用 `pg.wait_for_timeout()`，不能用 `time.sleep()`（那几秒里被拦的请求会一直挂着，回调的计数也不会动）。**不要挂 `page.on('request'/'response')`**：Playwright 会把每个请求的请求体整个传给 Python，几十 MB 的聊天保存一次就让 `evaluate` 卡 30 秒，测出来的时间全是假的（`stlib.Console` 因此只挂 console 和 pageerror）。
 
@@ -184,6 +188,11 @@ ST_DIR=~/st KEEP_ST=1 tests/run.sh t5
     - `saveChatConditional` 加了 60 秒硬超时：上传超过 60 秒时它先返回，请求还在后台继续。`slim` / `restoreInPlace` 是 `await saveChat()` 之后立刻看 `S.lastSave` 判断存没存上的，这种情况会误判成「还没存上」（不会丢东西，只是不自动重读）。压缩后一般传不了 60 秒，先不动。
     同一天把 1.2.13 放到这份开发分支上跑了全部脚本（另建 worktree、单独的端口和数据目录）：t1 16、t3 145、t4 8、t5 21、t6 34、t7 15，共 239 项全过。所以下一个版本如果和这份代码差不多，小锚不用改。
     新版本发布后：重搭环境、跑全部脚本；自检（1.2.13）就是为了万一没人跑测试时也能发现。
+    **2026-12-30：正式版到了 1.20.2（ee4bd4f），和上面看的开发分支差别很大：**
+    - **酒馆自己修掉了丢楼根因**。`getChat()` 读取失败（断网、非 2xx、JSON 不完整）不再塞开场白，改成 `reloadAfterChatLoadError()`：弹「Chat could not be loaded」，点 OK 就刷新页面；服务器 `/api/chats/get` 出异常也改成回 500，不再是 200 + 空对象。之后 `saveChatConditional()` 返回一个永远不结束的 Promise。读出来是空的（200 + 空对象）时仍会塞开场白，但保存带 `newChat` 标记，服务器发现文件已经存在就拒绝覆盖（实测磁盘 301 楼还在）。
+    - 所以在 1.20.2 上：t1 复现不出根因（该失败）；t3 的 C 段会一直卡住（`await ctx.saveChat()` 不返回），C、D、O 三段要摘掉才能往下跑；N1 不通过是因为酒馆读取期间自己就不保存了。
+    - 还没做：小锚的「没有读取成功」弹窗在 1.20.2 上会和酒馆自己的弹窗叠在一起，要不要让一个给另一个还没定；`chat_pre_overwrite_` 前缀已经进了正式版，「服务器」页还没认它；t1 / t3 / t6 要按酒馆版本分开写期望值；上游报告（第 7 条）基本不用发了。
+    - 1.2.14 的回归：1.19.1 上全过（t1 16、t3 145、t4 8、t5 21、t6 34、t7 15、t9 62，共 301 项）；1.20.2 上 t4 8、t5 21、t9 62 全过，t3 摘掉 C、D、O 三段后 122/124，拿 1.2.13 跑同一份也是同样的 122/124（N1 见上；P1 数读取次数，摘掉三段后次数不够）。1.20.2 上的 t6、t7 没跑。
 15. **手机负荷对照**（2026-12-11）。用户问新改的小锚会不会增加手机负荷（她强调只是问问，不一定是小锚的问题）。实际量了，结论是不会。做法：`git archive 0cd0531` 导出 1.2.11，把酒馆 `third-party/st-chat-anchor` 的符号链接在新旧两版之间切换；51.3 MB 的模拟聊天（824 楼，角色楼正文是 `<content>` + 22 KB 的 `<draw>`，`extra` 里 40 KB，带 swipe 副本和思维链）；用 CDP `Emulation.setCPUThrottlingRate` 把处理器调慢 4 倍模拟手机；`PerformanceObserver('longtask')` 数主线程被占的时间；新旧交替各跑三轮。脚本没进仓库（在当时的 scratchpad 里），要重做照这段写。数字（4 倍慢）：
     - 发一条消息到写进磁盘：不装小锚约 11.6 秒；1.2.11 约 6.2 秒；1.2.13 约 6.2 秒。主线程长任务合计：不装约 5.9 秒；新旧版都约 4.9 秒（三轮均值 4.93 对 4.95）。也就是每条消息那五秒主要是酒馆把整个聊天 stringify 再准备上传，装不装小锚都在；小锚的压缩是替换了原样上传的那部分，不是叠加。
     - 打开聊天：不装 8.0 秒；1.2.11 8.0–8.5 秒；1.2.13 8.4–8.6 秒，同一版本多跑几次也有 ±0.3 秒，分不出新旧。小锚的首次快照在酒馆打开完之后约 1.7 秒落库，长任务比不装多约 0.9 秒，新旧版一样（这是 1.0 就有的全量那一遍）。
@@ -191,3 +200,4 @@ ST_DIR=~/st KEEP_ST=1 tests/run.sh t5
     - 新版唯一多出来的：打开面板的「当前」页时算瘦身提示。列表出现慢约 0.1 秒；提示本身默认选项 0.3 秒、带标签段落 1.5 秒（`slimPlan`，10 毫秒一片，没有超过 50 毫秒的长任务），算一次缓存一分钟，面板不开不算。
     - 拆开量（4 倍慢，51 MB）：`JSON.stringify` 约 1.0 秒，`TextEncoder.encode` 约 1.4 秒，`CompressionStream` 约 1.9 秒，其中有一个 2.6 秒的长任务（流的管道在微任务里一口气跑完，中间不让出主线程）。
     没做的优化（她没要求，都是老行为）：压缩时用 `new Blob([body])` 代替先 `TextEncoder.encode` 可以省一次 50 MB 的拷贝，或者挪进 Worker；打开聊天时的全量那一遍可以推到空闲时再做。iPhone 上的 Safari 没量过，上面只说明新旧版的相对差别。
+16. **1.2.14 的负荷对照**（2026-12-30）。42.7 MB 的模拟聊天、4 倍慢、1.19.1，新旧各跑两批共 9 次。保存一次：总耗时持平（旧 6.9–8.3 秒，新 6.4–8.6 秒）；主线程最长一次被占 旧 3.5–4.9 秒 → 新 0.7–1.1 秒（剩下的是酒馆自己 stringify）；长任务合计 旧约 5.6–6.9 秒 → 新 1.2–2.4 秒；页面进程内存峰值 旧 277–287 MB → 新多数 215–246 MB（刚打开后的第一次没省，约 288 MB）。算瘦身计划新旧都是约 0.3 秒。新增的开销：4–12 MB 的中文聊天以前不压、现在会压，每 10 MB 按 4 倍慢约 1.2 秒（分成小块，不卡），换来上传小一截。
