@@ -12,7 +12,7 @@
  */
 
 const EXT = 'chat_anchor';
-const VERSION = '1.2.14'; // 和 manifest.json 保持一致（测试会核对）
+const VERSION = '1.2.15'; // 和 manifest.json 保持一致（测试会核对）
 const TAG = '[小锚]';
 const DB_NAME = 'ST_ChatAnchor';
 const DB_VER = 1;
@@ -449,6 +449,23 @@ function clearDropToast() {
     S.dropToast = null;
 }
 
+/**
+ * 屏幕上已经有弹窗时不叠上去。酒馆 1.20 起读取失败会自己弹窗（英文）、点了确定就刷新页面，刷新之前读取和保存都锁着，
+ * 小锚弹窗里的「重新读取」点了也没用。所以只挂一条中文提示说明白，让用户按酒馆的来。
+ * 不认版本也不认文字，只看有没有弹窗；弹窗关了、页面也没有要刷新（酒馆刷新前会把整页设成 inert），才弹小锚自己的。
+ */
+async function showLoadFailedAlone(info, p) {
+    const busy = () => document.body.inert || !!document.querySelector('dialog[open]');
+    if (busy()) {
+        const done = toastHold(`「${info.chatName}」没读出来，服务器上的存档没有被动。先点掉屏幕上的弹窗，页面刷新后再打开这个聊天就行。`);
+        const over = () => S.poison.get(info.key) !== p || p.okSeen || p.released || currentChat()?.key !== info.key;
+        for (let free = 0; free < 3 && !over(); free = busy() ? 0 : free + 1) await sleep(500); // 连着一秒半没有弹窗才算真的关了
+        done();
+        if (over()) return;
+    }
+    showLoadFailed(info, p);
+}
+
 function showLoadFailed(info, p) {
     if (S.popupOpen) return;
     S.popupOpen = true;
@@ -534,7 +551,7 @@ function onLoadSettled(info, ok, detail) {
         if (cur?.key !== info.key || ctx().chat.length !== 0) return;
         entry.confirmed = true;
         logEvent('读取失败', `「${cur.chatName}」没读出来（${entry.detail}），屏幕是空的，已暂停保存，存档未被覆盖`);
-        showLoadFailed(cur, entry);
+        showLoadFailedAlone(cur, entry).catch(warn);
     }, 1000);
     // 20 秒内没有等到酒馆的"聊天已切换"，说明不是酒馆自己在读取（比如别的插件），标记作废
     setTimeout(() => { if (S.poison.get(info.key) === entry && !entry.confirmed) S.poison.delete(info.key); }, 20000);

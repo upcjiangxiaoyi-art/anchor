@@ -353,7 +353,8 @@ def main():
         slim_part(pg, C)
         gzip_part(pg, C)
         warns = [t for ty, t in con.lines if ty == 'warning' and '[小锚]' in t and '压缩保存请求失败，原样发送' not in t]
-        C.ok(not warns and not con.errors, '全程没有意外的警告和页面错误', str(warns[:3] + con.errors[:3]))
+        errs = [e for e in con.errors if 'Internal S' not in e]  # 酒馆连不上 AI Horde 时的 500，和 t3 一样排除
+        C.ok(not warns and not errs, '全程没有意外的警告和页面错误（horde 的 500 除外）', str(warns[:3] + errs[:3]))
         b.close()
     return C.done()
 

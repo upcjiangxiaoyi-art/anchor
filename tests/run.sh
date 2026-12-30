@@ -2,7 +2,7 @@
 # 小锚端到端测试：起酒馆 → 跑脚本 → 关酒馆
 #
 # 用法：
-#   ST_DIR=/path/to/SillyTavern tests/run.sh            跑全部（t1 t3 t4 t5 t6 t9）
+#   ST_DIR=/path/to/SillyTavern tests/run.sh            跑全部（t1 t3 t4 t5 t6 t9 t10）
 #   ST_DIR=... tests/run.sh t3                           只跑一个
 #   ST_DIR=... ST_CONFIG=tests/out/config-gzip.yaml tests/run.sh t5
 #
@@ -14,7 +14,7 @@
 #   ST_CONFIG   额外的 config.yaml 路径（可选）
 #   ST_COMPRESS=1  用开了 requestCompression（minPayloadSize 2kb）的配置起酒馆，给 t7 用
 #   KEEP_ST=1   跑完不关酒馆
-# 默认跑 t1 t3 t4 t5 t6 t9。t7（压缩）要单独用 ST_COMPRESS=1 起一个实例；t8（性能）慢，手动跑。
+# 默认跑 t1 t3 t4 t5 t6 t9 t10。t7（压缩）要单独用 ST_COMPRESS=1 起一个实例；t8（性能）慢，手动跑。
 # 如果端口上已经有酒馆在跑，就直接用它，跑完也不关。
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -80,7 +80,7 @@ cleanup() {
 trap cleanup EXIT
 
 TESTS=("$@")
-[ ${#TESTS[@]} -eq 0 ] && TESTS=(t1 t3 t4 t5 t6 t9)
+[ ${#TESTS[@]} -eq 0 ] && TESTS=(t1 t3 t4 t5 t6 t9 t10)
 FAIL=0
 for t in "${TESTS[@]}"; do
     f=$(ls "$HERE"/"${t}"_*.py 2>/dev/null | head -1)
